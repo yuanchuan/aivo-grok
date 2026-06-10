@@ -1,6 +1,6 @@
 {
   "name": "aivo-grok",
-  "version": "0.2.0",
+  "version": "0.1.0",
   "description": "An aivo plugin that runs xAI's grok CLI on aivo-managed keys, models and endpoints (BYOK).",
   "license": "MIT",
   "author": "yuanchuan",
