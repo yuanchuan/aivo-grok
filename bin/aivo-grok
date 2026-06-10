@@ -1,0 +1,909 @@
+#!/usr/bin/env node
+// aivo-grok — an aivo plugin that runs xAI's `grok` CLI on aivo-managed keys.
+//
+// Invoked by aivo as `aivo-grok <args>` when the user types `aivo grok …`.
+// We declare `type: coding-agent` (so aivo records the run in its stats/logs) and
+// request the `endpoint` capability. aivo serves the active key through a loopback
+// gateway and hands us, in the environment:
+//   - AIVO_ENDPOINT_URL + AIVO_ENDPOINT_TOKEN — an OpenAI-compatible `/v1` proxy
+//     (it serves `/v1/models` + `/v1/chat/completions` and counts our tokens);
+//   - AIVO_KEY_MODEL — the model aivo resolved for this run, if any;
+//   - AIVO_MODEL_CONTEXT_WINDOW / AIVO_MODEL_MAX_OUTPUT_TOKENS — the model's
+//     real limits, advisory, present only when aivo knows them (we pin them in
+//     grok's per-launch config.toml — see modelLimitsToml).
+// grok speaks BYOK through env vars: GROK_MODELS_BASE_URL points its inference +
+// model-list at our gateway, XAI_API_KEY is the bearer, GROK_DEFAULT_MODEL picks
+// the model. With a custom models base grok uses API-key auth (no `grok login`)
+// and the chat-completions wire — exactly what our gateway serves — so there's no
+// config file to rewrite and no protocol bridging. aivo owns key + model selection
+// for a coding-agent plugin (resolves -k/-m and strips them before us), so we add
+// no key/model flags of our own and never see a raw secret.
+
+'use strict';
+
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const VERSION = '0.2.0';
+const HOMEPAGE = 'https://github.com/yuanchuan/aivo-grok';
+
+// Env override for the wrapped binary (tests / non-PATH installs); else found on PATH.
+const GROK_BIN_ENV = 'GROK_BIN';
+// grok's own installer (from x.ai). Shown by aivo when the binary is missing.
+const GROK_INSTALL = 'curl -fsSL https://x.ai/cli/install.sh | bash';
+
+const isWindows = process.platform === 'win32';
+
+// --- errors -------------------------------------------------------------------
+
+// Recoverable, user-facing error: thrown by helpers, caught at the top level so we
+// print a clean message instead of a stack trace.
+class UserError extends Error {}
+
+function die(msg, code = 1) {
+  process.stderr.write(`aivo-grok: ${msg}\n`);
+  process.exit(code);
+}
+
+// --- text / env helpers -------------------------------------------------------
+
+// Strip SGR escape sequences (ESC [ … m) so we can read aivo's version output.
+function stripAnsi(s) {
+  return String(s).replace(/\x1b\[[0-9;]*m/g, '');
+}
+
+// An env var, trimmed, treated as absent when empty.
+function nonemptyEnv(env, name) {
+  const v = env[name];
+  if (v == null) return undefined;
+  const t = String(v).trim();
+  return t === '' ? undefined : t;
+}
+
+// An advisory AIVO_MODEL_* limit: a plain positive integer, else absent.
+// Absent means aivo doesn't know — keep grok's defaults (per the protocol).
+function advisoryInt(env, name) {
+  const v = nonemptyEnv(env, name);
+  if (v === undefined) return undefined;
+  const n = Number(v);
+  return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+}
+
+// --- platform / path helpers --------------------------------------------------
+
+function findOnPath(bin, env) {
+  const e = env || process.env;
+  const exts = isWindows ? (e.PATHEXT || '.EXE;.CMD;.BAT').split(';') : [''];
+  for (const dir of (e.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = path.join(dir, bin + ext);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+function resolveGrokBin(env) {
+  const e = env || process.env;
+  return nonemptyEnv(e, GROK_BIN_ENV) || findOnPath('grok', e);
+}
+
+// --- connection + BYOK env (pure) ---------------------------------------------
+
+// aivo's endpoint handoff for this run: a loopback gateway base URL (already
+// ending in `/v1`) + a bearer token that authorizes only that local proxy (the
+// upstream secret never leaves aivo), plus the model aivo resolved and — when
+// aivo knows them — the model's real context/output limits (advisory).
+function resolveConnection(env) {
+  const e = env || process.env;
+  const baseUrl = nonemptyEnv(e, 'AIVO_ENDPOINT_URL');
+  const token = nonemptyEnv(e, 'AIVO_ENDPOINT_TOKEN');
+  if (!baseUrl || !token) {
+    throw new UserError(
+      "aivo didn't provide an endpoint. Launch via `aivo grok` on a recent aivo, " +
+        'and grant the endpoint capability (`aivo plugins install … --trust`). ' +
+        "OAuth keys can't be bridged — pick a servable key with `aivo keys use <id>`.",
+    );
+  }
+  return {
+    baseUrl: baseUrl.replace(/\/+$/, ''),
+    token,
+    model: nonemptyEnv(e, 'AIVO_KEY_MODEL'),
+    contextWindow: advisoryInt(e, 'AIVO_MODEL_CONTEXT_WINDOW'),
+    maxOutputTokens: advisoryInt(e, 'AIVO_MODEL_MAX_OUTPUT_TOKENS'),
+  };
+}
+
+// grok runs the main agent turn on GROK_DEFAULT_MODEL, but several auxiliary
+// features (session-title, suggestions, web-search, image description) otherwise
+// fall back to its built-in `grok-build` model — which 400s against any non-xAI
+// key (e.g. DeepSeek: "you passed grok-build"). Pin them to the resolved model so
+// the whole session runs on the user's model; defer to anything they set.
+const GROK_AUX_MODEL_VARS = [
+  'GROK_SESSION_SUMMARY_MODEL',
+  'GROK_SUGGESTIONS_AI_MODEL',
+  'GROK_WEB_SEARCH_MODEL',
+  'GROK_IMAGE_DESCRIPTION_MODEL',
+];
+
+// aivo's config dir (the child gets AIVO_CONFIG_DIR; fall back to the default).
+function aivoConfigDir(env) {
+  return (
+    nonemptyEnv(env || process.env, 'AIVO_CONFIG_DIR') ||
+    path.join(os.homedir(), '.config', 'aivo')
+  );
+}
+
+// Root holding aivo-managed per-model grok homes.
+function grokHomesBase(env) {
+  return path.join(aivoConfigDir(env), 'grok-homes');
+}
+
+// Filesystem-safe slug for a model id (e.g. `hf:owner/repo` → `hf_owner_repo`).
+function sanitizeModel(model) {
+  return String(model).replace(/[^A-Za-z0-9._-]/g, '_') || 'default';
+}
+
+// A FRESH GROK_HOME for this launch (see buildChildEnv). pid+time+counter makes it
+// unique; the model prefix keeps it readable. Each launch gets its own so grok's
+// lingering daemon never shares a home/lock with the next run.
+let homeSeq = 0;
+function aivoGrokHome(env, model) {
+  homeSeq += 1;
+  return path.join(
+    grokHomesBase(env),
+    `${sanitizeModel(model)}-${process.pid}-${Date.now()}-${homeSeq}`,
+  );
+}
+
+// Launch homes are kept (so `aivo share` can read a recent run) but GC'd past this
+// age so they don't accumulate forever.
+const GROK_HOME_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+// Best-effort: drop launch homes older than the retention window. Concurrent runs'
+// homes are far younger than the cutoff, so this never removes a live one.
+function gcOldGrokHomes(env, nowMs) {
+  const base = grokHomesBase(env);
+  let entries;
+  try {
+    entries = fs.readdirSync(base, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const dir = path.join(base, e.name);
+    try {
+      if (nowMs - fs.statSync(dir).mtimeMs > GROK_HOME_RETENTION_MS) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    } catch {
+      /* ignore — a concurrent run may be writing it */
+    }
+  }
+}
+
+// Map aivo's endpoint handoff onto grok's BYOK env vars, returning a fresh child
+// environment. GROK_MODELS_BASE_URL drives both the startup `/models` fetch and
+// inference; XAI_API_KEY is the bearer; GROK_DEFAULT_MODEL picks the model aivo
+// resolved (we set the default rather than forcing `-m`, so the id is applied
+// after grok has fetched our `/models` list — `-m` is validated eagerly).
+function buildChildEnv(baseEnv, conn) {
+  const env = { ...baseEnv };
+  env.GROK_MODELS_BASE_URL = conn.baseUrl;
+  env.XAI_API_KEY = conn.token;
+  if (conn.model) {
+    env.GROK_DEFAULT_MODEL = conn.model;
+    for (const v of GROK_AUX_MODEL_VARS) {
+      if (!nonemptyEnv(baseEnv, v)) env[v] = conn.model;
+    }
+    // Keep grok's goal/agentic sub-steps on the active model rather than grok-build.
+    if (!nonemptyEnv(baseEnv, 'GROK_GOAL_USE_CURRENT_MODEL_ONLY')) {
+      env.GROK_GOAL_USE_CURRENT_MODEL_ONLY = '1';
+    }
+    // Session isolation + reliability. grok daemonizes a leader that outlives the
+    // invocation and holds a lock under its home AND binds a shared leader socket;
+    // with the defaults, the next launch (and any second window) blocks on that
+    // lock/handshake — intermittent startup hangs, and a second window inheriting
+    // the first's key. Verified fix: give every launch its OWN fresh GROK_HOME and
+    // a leader socket *inside* it, so nothing is shared and concurrent sessions on
+    // different keys run independently. (Isolating only one of the two still hangs;
+    // both together = reliable.) Defer to user-set values.
+    if (!nonemptyEnv(baseEnv, 'GROK_HOME')) {
+      const home = aivoGrokHome(baseEnv, conn.model);
+      env.GROK_HOME = home;
+      if (!nonemptyEnv(baseEnv, 'GROK_LEADER_SOCKET')) {
+        env.GROK_LEADER_SOCKET = path.join(home, 'leader.sock');
+      }
+    }
+  }
+  return env;
+}
+
+// grok can't learn a model's true limits from the gateway's `/v1/models` — it
+// parses its own `context_window` field, not the `context_length` aivo serves,
+// and falls back to a hardcoded guess ("prefetched model missing context_window,
+// inheriting from hardcoded default") — so auto-compaction fires at the wrong
+// point and responses may truncate. aivo hands the real limits over as advisory
+// env (AIVO_MODEL_CONTEXT_WINDOW / AIVO_MODEL_MAX_OUTPUT_TOKENS); pin them via
+// grok's own knob: a `[model."<id>"]` override in the launch home's config.toml
+// (highest priority in grok's model resolution — merged over the /v1/models
+// prefetch, so only these two fields change). Returns the TOML text, or null
+// when aivo sent no limits (absent vars mean aivo doesn't know — grok's
+// defaults stand, per the protocol).
+function modelLimitsToml(conn) {
+  const fields = [];
+  if (conn.contextWindow) fields.push(`context_window = ${conn.contextWindow}`);
+  if (conn.maxOutputTokens) fields.push(`max_completion_tokens = ${conn.maxOutputTokens}`);
+  if (!fields.length || !conn.model) return null;
+  // TOML basic-string escape for the quoted model-id key.
+  const id = String(conn.model).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return [
+    "# Written by aivo-grok for this launch: the resolved model's real limits",
+    "# (aivo's AIVO_MODEL_* handoff), so grok doesn't assume a default window.",
+    `[model."${id}"]`,
+    ...fields,
+    '',
+  ].join('\n');
+}
+
+// Human-readable limits summary for doctor / --aivo-print-config.
+function limitsLine(conn) {
+  const parts = [];
+  if (conn.contextWindow) parts.push(`context ${conn.contextWindow}`);
+  if (conn.maxOutputTokens) parts.push(`max output ${conn.maxOutputTokens}`);
+  return parts.length
+    ? `${parts.join(' · ')} tokens (pinned for grok)`
+    : '(not provided — grok defaults apply)';
+}
+
+// --- subprocess ---------------------------------------------------------------
+
+// Run a command capturing stdout/stderr as UTF-8, with NO_COLOR so we can read
+// version output without ANSI noise.
+function runCapture(bin, args, env) {
+  const result = spawnSync(bin, args, {
+    encoding: 'utf8',
+    env: { ...(env || process.env), NO_COLOR: '1' },
+  });
+  return { stdout: result.stdout || '', stderr: result.stderr || '', error: result.error };
+}
+
+// Launch grok with our BYOK env, inheriting stdio, and exit with its code. The
+// transcript for `aivo share` is produced on demand later via
+// `--aivo-export-transcript` (native mode) — nothing to write here. grok's leader
+// lives under the per-model GROK_HOME (see buildChildEnv) and is reused by later
+// same-model launches; we don't tear it down (a concurrent same-model window may
+// share it).
+function launchGrok(grokBin, passthrough, childEnv) {
+  const result = spawnSync(grokBin, passthrough, { stdio: 'inherit', env: childEnv });
+  if (result.error) {
+    if (result.error.code === 'ENOENT') {
+      throw new UserError(
+        `\`grok\` not found. Install it with:\n  ${GROK_INSTALL}\n(or run: aivo grok install)`,
+      );
+    }
+    throw new UserError(`failed to launch grok: ${result.error.message}`);
+  }
+  if (typeof result.status === 'number') process.exit(result.status);
+  process.exit(result.signal ? 1 : 0);
+}
+
+// --- aivo share: grok session → SharePayload (native export) ------------------
+//
+// grok stores a run at `<grok-home>/sessions/<url-encoded-cwd>/<session-uuid>/`
+// with `summary.json` (id, title, model, timestamps) and `chat_history.jsonl`
+// (one `{type, content}` message per line). aivo calls
+// `aivo-grok --aivo-export-transcript --cwd <cwd> --ts <ts>`; we find the session
+// that ran in <cwd> nearest <ts> and emit one `SharePayload` JSON labeled
+// `source: grok`. Tool I/O mapping is best-effort over grok's block shapes.
+
+function grokHome(env) {
+  return nonemptyEnv(env || process.env, 'GROK_HOME') || path.join(os.homedir(), '.grok');
+}
+
+function sessionsRoot(env) {
+  return path.join(grokHome(env), 'sessions');
+}
+
+// Resolve a path through symlinks (so /tmp → /private/tmp on macOS) before
+// encoding the cwd dir, matching how grok records the session's cwd.
+function canonicalPath(p) {
+  if (!p) return p;
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+// grok names a cwd's session dir as the URL-encoded absolute path
+// (`/private/tmp/x` → `%2Fprivate%2Ftmp%2Fx`).
+function encodeCwdDir(cwd) {
+  return encodeURIComponent(cwd);
+}
+
+function projectName(cwd) {
+  if (!cwd) return undefined;
+  const base = path.basename(cwd.replace(/[\\/]+$/, ''));
+  return base || undefined;
+}
+
+// Read a jsonl file into an array of parsed objects, skipping blank/bad lines.
+function readJsonl(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      out.push(JSON.parse(line));
+    } catch {
+      /* skip malformed line */
+    }
+  }
+  return out;
+}
+
+function parseSummary(dir) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dir, 'summary.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function summaryTimeMs(summary) {
+  const s = summary || {};
+  const t = Date.parse(s.updated_at || s.last_active_at || s.created_at || '');
+  return Number.isFinite(t) ? t : 0;
+}
+
+// Every `sessions/` root to search: the default/user GROK_HOME plus each aivo
+// per-model home (we isolate runs per model, so a run's session lives under one of
+// those — the export invocation doesn't know which model, so we scan them all).
+function allSessionRoots(env) {
+  const roots = [sessionsRoot(env)];
+  const base = grokHomesBase(env);
+  let homes;
+  try {
+    homes = fs.readdirSync(base, { withFileTypes: true });
+  } catch {
+    homes = [];
+  }
+  for (const h of homes) {
+    if (h.isDirectory()) roots.push(path.join(base, h.name, 'sessions'));
+  }
+  return roots;
+}
+
+// Find the grok session for this run across all session roots: prefer each root's
+// cwd-partitioned dir, falling back to a full scan; among candidates pick the one
+// whose last activity is nearest the run timestamp.
+function findRunSession(cwd, tsMs, env) {
+  const candidates = [];
+  const scanCwdDir = (encDir) => {
+    let subs;
+    try {
+      subs = fs.readdirSync(encDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const s of subs) {
+      if (!s.isDirectory()) continue;
+      const dir = path.join(encDir, s.name);
+      if (!fs.existsSync(path.join(dir, 'chat_history.jsonl'))) continue;
+      const summary = parseSummary(dir);
+      candidates.push({ dir, summary, t: summaryTimeMs(summary) });
+    }
+  };
+  const roots = allSessionRoots(env);
+  const encCwd = encodeCwdDir(canonicalPath(cwd));
+  for (const root of roots) scanCwdDir(path.join(root, encCwd));
+  if (!candidates.length) {
+    for (const root of roots) {
+      let dirs;
+      try {
+        dirs = fs.readdirSync(root, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const d of dirs) if (d.isDirectory()) scanCwdDir(path.join(root, d.name));
+    }
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => Math.abs(a.t - tsMs) - Math.abs(b.t - tsMs));
+  return candidates[0];
+}
+
+// Normalize tool-call arguments to a JSON value: parse a JSON string, else keep.
+function normArgs(v) {
+  if (v == null) return {};
+  if (typeof v === 'string') {
+    try {
+      return JSON.parse(v);
+    } catch {
+      return v;
+    }
+  }
+  return v;
+}
+
+// Flatten a grok tool_result block's payload into (ok, output).
+function toolResult(b) {
+  const status = (b.status || (b.run && b.run.status) || '').toString();
+  const ok = !status.toLowerCase().includes('error') && b.is_error !== true;
+  let output = b.output ?? b.content ?? b.text ?? (b.run && b.run.result);
+  if (output != null && typeof output !== 'string') output = JSON.stringify(output);
+  return { ok, output: output || '' };
+}
+
+// Map one grok content value (string | block[]) into share content blocks plus
+// any reasoning text pulled out of thinking/reasoning blocks.
+function contentToBlocks(content) {
+  const blocks = [];
+  let reasoning = '';
+  if (typeof content === 'string') {
+    if (content.trim()) blocks.push({ type: 'text', text: content });
+    return { blocks, reasoning };
+  }
+  if (!Array.isArray(content)) return { blocks, reasoning };
+  for (const b of content) {
+    if (!b || typeof b !== 'object') continue;
+    switch (b.type) {
+      case 'text':
+        if (typeof b.text === 'string' && b.text) blocks.push({ type: 'text', text: b.text });
+        break;
+      case 'reasoning':
+      case 'thinking': {
+        const r = b.text || b.thinking || b.reasoning || '';
+        if (r) reasoning += (reasoning ? '\n' : '') + r;
+        break;
+      }
+      case 'tool_call':
+      case 'tool_use':
+        blocks.push({
+          type: 'tool_call',
+          id: b.id || b.tool_call_id,
+          name: b.name || (b.function && b.function.name) || 'tool',
+          arguments: normArgs(b.arguments ?? b.args ?? b.input ?? (b.function && b.function.arguments)),
+        });
+        break;
+      case 'tool_result': {
+        const { ok, output } = toolResult(b);
+        blocks.push({ type: 'tool_result', id: b.id || b.tool_use_id || b.toolUseID, ok, output });
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return { blocks, reasoning };
+}
+
+// grok wraps the human prompt as `<user_query>…</user_query>` and injects an
+// `<user_info>` environment block as its own user turn. Share viewers fold
+// tag-wrapped content into a collapsed "envelope", so left as-is the actual input
+// shows up folded. Unwrap the query to its bare text, and drop the pure env block
+// (it's injected context, not something the user typed).
+const USER_QUERY_RE = /^<user_query>\s*([\s\S]*?)\s*<\/user_query>$/;
+const ENV_ENVELOPE_RE =
+  /^<(user_info|system[_-]?reminder|environment[_-]?info|project_layout|git_status|workspace_info)>[\s\S]*<\/\1>$/;
+
+function normalizeUserBlocks(blocks) {
+  const out = [];
+  for (const b of blocks) {
+    if (b.type !== 'text') {
+      out.push(b);
+      continue;
+    }
+    const t = b.text.trim();
+    const q = t.match(USER_QUERY_RE);
+    if (q) {
+      const inner = q[1].trim();
+      if (inner) out.push({ type: 'text', text: inner });
+      continue;
+    }
+    if (ENV_ENVELOPE_RE.test(t)) continue; // drop grok's injected env context
+    out.push(b);
+  }
+  return out;
+}
+
+// One grok chat_history message → one ShareMessage. Skips the system prompt and
+// the synthetic context messages grok injects; returns null when empty.
+function grokMessageToShare(msg) {
+  if (!msg || typeof msg !== 'object') return null;
+  const kind = msg.type || msg.role;
+  if (kind === 'system') return null;
+  if (msg.synthetic_reason) return null;
+  const role = kind === 'assistant' ? 'assistant' : kind === 'tool' ? 'tool' : 'user';
+  const { blocks, reasoning } = contentToBlocks(msg.content);
+  // OpenAI-shaped assistant tool calls carried alongside content.
+  if (Array.isArray(msg.tool_calls)) {
+    for (const tc of msg.tool_calls) {
+      const fn = tc.function || {};
+      blocks.push({
+        type: 'tool_call',
+        id: tc.id,
+        name: fn.name || tc.name || 'tool',
+        arguments: normArgs(fn.arguments ?? tc.arguments),
+      });
+    }
+  }
+  let r = reasoning;
+  for (const k of ['reasoning', 'reasoning_content', 'thinking']) {
+    if (typeof msg[k] === 'string' && msg[k]) r += (r ? '\n' : '') + msg[k];
+  }
+  const content =
+    role === 'user'
+      ? normalizeUserBlocks(blocks)
+      : blocks.filter((b) => b.type !== 'tool_call' || b.id !== undefined || b.name);
+  if (!content.length && !r) return null;
+  const out = { role, content };
+  if (r) out.reasoning = r;
+  if (typeof msg.model_id === 'string') out.model = msg.model_id;
+  return out;
+}
+
+// Assemble a SharePayload from a located session. `model` is left off — aivo
+// overrides it from the logged run. `meta` is filled with valid placeholders;
+// aivo re-runs redaction and stamps its own version/served_at.
+function buildSharePayload({ id, cwd, summary, messages }) {
+  const s = summary || {};
+  const created = s.created_at;
+  const updated = s.updated_at || s.last_active_at;
+  const project = {};
+  if (cwd) project.root = cwd;
+  const name = projectName(cwd);
+  if (name) project.name = name;
+  const payload = {
+    schema_version: '1',
+    source_cli: 'grok',
+    session_id: id,
+    project,
+    messages,
+    meta: {
+      aivo_version: VERSION,
+      redacted: false,
+      live: false,
+      served_at: updated || created || new Date().toISOString(),
+    },
+  };
+  if (created) payload.created_at = created;
+  if (updated) payload.updated_at = updated;
+  return payload;
+}
+
+// `aivo share` entry point. Prints one SharePayload JSON and exits 0; exits 1
+// with a stderr note when no session matches (a clean share error for aivo).
+function exportTranscript(cwd, tsIso, env) {
+  const tsMs = Date.parse(tsIso || '');
+  const session = findRunSession(cwd, Number.isFinite(tsMs) ? tsMs : Date.now(), env);
+  if (!session) {
+    process.stderr.write('aivo-grok: no grok session matched this run\n');
+    process.exit(1);
+  }
+  const messages = readJsonl(path.join(session.dir, 'chat_history.jsonl'))
+    .map(grokMessageToShare)
+    .filter(Boolean);
+  const id =
+    (session.summary && session.summary.info && session.summary.info.id) ||
+    path.basename(session.dir);
+  const payload = buildSharePayload({
+    id,
+    cwd: canonicalPath(cwd),
+    summary: session.summary,
+    messages,
+  });
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
+  process.exit(0);
+}
+
+// --- arg parsing --------------------------------------------------------------
+
+// aivo owns key/model selection for a coding-agent plugin (it resolves -k/-m and
+// strips them before us), so we parse only our own meta flags; everything else —
+// the prompt and all of grok's flags — passes straight through to grok.
+//
+// Defensive: aivo normally strips its own flags, but a dispatch race can leak one
+// through (when aivo momentarily misclassifies us as non-coding-agent it forwards
+// the raw argv). grok then dies on `error: unexpected argument '-k'`. So we also
+// swallow aivo's flags here rather than forward them — the key/model already
+// arrive via the endpoint env, so a stray copy is redundant. (`-m` is aivo's model
+// flag, delivered as GROK_DEFAULT_MODEL; grok has no `-k`.)
+const AIVO_VALUE_FLAGS = new Set(['-k', '--key', '-m', '--model']);
+const AIVO_BARE_FLAGS = new Set(['--debug', '--dry-run']);
+const AIVO_INLINE_FLAG_RE = /^(-k|--key|-m|--model|--debug)=/;
+
+function parseArgs(argv) {
+  const opts = { help: false, printConfig: false, passthrough: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--aivo-print-config') opts.printConfig = true;
+    else if (arg === '--aivo-help' || arg === '--help' || arg === '-h') opts.help = true;
+    else if (AIVO_VALUE_FLAGS.has(arg)) {
+      // swallow a following value too, unless it's bare (next is another flag/absent)
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-')) i++;
+    } else if (AIVO_BARE_FLAGS.has(arg) || AIVO_INLINE_FLAG_RE.test(arg)) {
+      // swallow (no value to consume)
+    } else opts.passthrough.push(arg);
+  }
+  return opts;
+}
+
+// Read `--flag value` out of an argv slice (for --aivo-export-transcript).
+function flagValue(argv, name) {
+  const i = argv.indexOf(name);
+  return i >= 0 && i + 1 < argv.length ? argv[i + 1] : undefined;
+}
+
+// --- manifest -----------------------------------------------------------------
+
+function manifest() {
+  return {
+    name: 'grok',
+    version: VERSION,
+    protocol: '1',
+    // A coding agent → aivo records the run in `aivo stats` / `aivo logs`.
+    type: 'coding-agent',
+    description: "Run xAI's grok CLI on aivo-managed keys, models and endpoints (BYOK).",
+    roles: ['subcommand'],
+    // Our `--help` is self-contained and aivo-aware (documents -k/-m/--debug),
+    // so aivo skips its help banner.
+    documents_aivo_flags: true,
+    // `endpoint`: the routed loopback gateway (every servable key, usage counted)
+    // — aivo's one key handoff. `spawn`: we launch `grok`. We deliberately do NOT
+    // declare `stats`: grok keeps no per-token usage we report, and all inference
+    // goes through aivo's endpoint, so aivo's own per-(tool,model) accounting is
+    // the authoritative source — declaring `stats` would shadow it with zeros.
+    capabilities: ['endpoint', 'spawn'],
+    homepage: HOMEPAGE,
+    // Native export: we emit our own SharePayload via `--aivo-export-transcript`,
+    // so `aivo share` labels grok runs `source: grok` with full tool I/O — rather
+    // than borrowing another format's reader.
+    transcripts: { format: 'native' },
+    // We wrap the `grok` binary; let aivo offer to install it at plugin-install
+    // time. `aivo grok install` remains the manual path.
+    requires: [{ bin: 'grok', install: GROK_INSTALL }],
+  };
+}
+
+function printManifest() {
+  process.stdout.write(`${JSON.stringify(manifest())}\n`);
+}
+
+// --- help ---------------------------------------------------------------------
+
+// Our own concise, aivo-aware help. We set `documents_aivo_flags: true`, so this
+// must cover the flags aivo intercepts for a coding-agent plugin (-k/-m/--debug).
+// Answered standalone: no endpoint, no model, no network (like --aivo-manifest).
+function helpText() {
+  return `aivo grok — run xAI's grok CLI on your active aivo key (BYOK, no grok login)
+
+Usage:
+  aivo grok [grok args…]   Launch grok; extra flags pass through to grok
+  aivo grok -k <id>        Pick the key   (bare -k → picker)
+  aivo grok -m <id>        Pick the model (bare -m → picker)
+  aivo grok --debug        Log routing + endpoint requests to AIVO_DEBUG_LOG
+  aivo grok doctor         Diagnose grok + the resolved upstream
+  aivo grok install        Install the grok binary
+
+-k/-m/--debug are aivo's own flags (resolved and stripped before grok reaches it).
+Run \`grok --help\` for grok's own flags · \`--aivo-print-config\` previews the resolved config.
+Note: grok's web-search tool needs a Responses-API model; pass \`--disable-web-search\` if it errors.
+`;
+}
+
+function printHelp() {
+  process.stdout.write(helpText());
+}
+
+// --- subcommands --------------------------------------------------------------
+
+function doctor() {
+  let ok = true;
+  process.stdout.write('aivo-grok doctor\n\n');
+
+  const grokBin = resolveGrokBin();
+  if (grokBin) {
+    const v = runCapture(grokBin, ['--version']);
+    const raw = (v.stdout.trim() || v.stderr.trim()).split('\n')[0].trim() || 'version?';
+    process.stdout.write(`✓ grok: ${grokBin} (${raw})\n`);
+  } else {
+    ok = false;
+    process.stdout.write('✗ grok: not found on PATH (run: aivo grok install)\n');
+  }
+
+  const aivoBin = nonemptyEnv(process.env, 'AIVO_BIN') || 'aivo';
+  const av = runCapture(aivoBin, ['--version']);
+  if (av.error) {
+    process.stdout.write('· aivo: not found on PATH (fine if launched via `aivo grok`)\n');
+  } else {
+    process.stdout.write(`✓ aivo: ${stripAnsi(av.stdout).trim() || 'found'}\n`);
+  }
+
+  try {
+    const conn = resolveConnection();
+    process.stdout.write('✓ upstream: aivo endpoint (routed; usage counted)\n');
+    process.stdout.write(`  base URL: ${conn.baseUrl}\n`);
+    process.stdout.write(
+      `  model:    ${conn.model || '(none selected — aivo will prompt, or pass -m <id>)'}\n`,
+    );
+    process.stdout.write(`  limits:   ${limitsLine(conn)}\n`);
+  } catch (e) {
+    ok = false;
+    process.stdout.write(`✗ upstream: ${e.message}\n`);
+  }
+
+  process.stdout.write(`\n${ok ? 'All good.' : 'Problems found.'}\n`);
+  return ok ? 0 : 1;
+}
+
+function install() {
+  if (isWindows) {
+    process.stderr.write(
+      'aivo-grok: no Windows installer for grok yet. See https://x.ai/cli for options.\n',
+    );
+    return 1;
+  }
+  process.stdout.write('Installing grok CLI (x.ai)…\n');
+  const result = spawnSync('sh', ['-c', GROK_INSTALL], { stdio: 'inherit' });
+  if (result.error) {
+    process.stderr.write(`aivo-grok: could not run installer: ${result.error.message}\n`);
+    return 1;
+  }
+  return typeof result.status === 'number' ? result.status : 1;
+}
+
+function printConfigPreview(conn) {
+  const bin = resolveGrokBin() || '(grok not found on PATH)';
+  const lines = [
+    'aivo-grok — dry run (nothing launched)',
+    '',
+    'Source:    aivo endpoint (routed; usage counted)',
+    `Base URL:  ${conn.baseUrl}`,
+    `Model:     ${conn.model}`,
+    `Limits:    ${limitsLine(conn)}`,
+    'Auth:      XAI_API_KEY (per-launch bearer; secret stays in aivo)',
+    `grok:      ${bin}`,
+    '',
+    'Environment handed to grok:',
+    `  GROK_MODELS_BASE_URL=${conn.baseUrl}`,
+    '  XAI_API_KEY=<redacted>',
+    `  GROK_DEFAULT_MODEL=${conn.model}`,
+    `  GROK_HOME=${path.join(grokHomesBase(process.env), sanitizeModel(conn.model))}-<fresh per launch>`,
+  ];
+  const limits = modelLimitsToml(conn);
+  if (limits) {
+    lines.push('', 'Model limits pinned in <GROK_HOME>/config.toml:');
+    for (const l of limits.trimEnd().split('\n')) {
+      if (!l.startsWith('#')) lines.push(`  ${l}`);
+    }
+  }
+  lines.push('');
+  process.stdout.write(lines.join('\n'));
+}
+
+// --- bridge + main ------------------------------------------------------------
+
+function bridge(argv) {
+  const opts = parseArgs(argv);
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+
+  const conn = resolveConnection();
+  if (!conn.model) {
+    throw new UserError(
+      'no model resolved. Select one in aivo — `aivo grok -m <id>`, or it will ' +
+        'prompt you — then re-run. See: aivo grok --aivo-help',
+    );
+  }
+
+  if (opts.printConfig) {
+    printConfigPreview(conn);
+    return;
+  }
+
+  const grokBin = resolveGrokBin();
+  if (!grokBin) {
+    throw new UserError(
+      `\`grok\` not found on PATH. Install it with:\n  ${GROK_INSTALL}\n(or run: aivo grok install)`,
+    );
+  }
+  const childEnv = buildChildEnv(process.env, conn);
+  // Create this launch's home up front (so grok can bind the leader socket inside
+  // it) and sweep stale ones. Skipped when the user pinned their own GROK_HOME.
+  if (!nonemptyEnv(process.env, 'GROK_HOME') && childEnv.GROK_HOME) {
+    gcOldGrokHomes(process.env, Date.now());
+    try {
+      fs.mkdirSync(childEnv.GROK_HOME, { recursive: true });
+      // Pin the model's real limits in this launch's config.toml so grok's
+      // auto-compaction tracks the actual window instead of its built-in guess.
+      // Only homes we created: a user-pinned GROK_HOME (and its config.toml,
+      // where they set their own [model.*] overrides) is never written to.
+      const limits = modelLimitsToml(conn);
+      if (limits) fs.writeFileSync(path.join(childEnv.GROK_HOME, 'config.toml'), limits);
+    } catch {
+      /* grok will create it; socket bind may still race, best-effort */
+    }
+  }
+  launchGrok(grokBin, opts.passthrough, childEnv);
+}
+
+function main(argv) {
+  switch (argv[0]) {
+    case '--aivo-manifest':
+      printManifest();
+      return;
+    case '--aivo-export-transcript':
+      exportTranscript(flagValue(argv, '--cwd') || process.cwd(), flagValue(argv, '--ts'));
+      return;
+    case '--aivo-help':
+    case 'help':
+      printHelp();
+      return;
+    case 'doctor':
+      process.exit(doctor());
+      return;
+    case 'install':
+      process.exit(install());
+      return;
+    default:
+      break;
+  }
+  try {
+    bridge(argv);
+  } catch (e) {
+    if (e instanceof UserError) die(e.message, 1);
+    throw e;
+  }
+}
+
+if (require.main === module) {
+  main(process.argv.slice(2));
+}
+
+module.exports = {
+  VERSION,
+  GROK_INSTALL,
+  manifest,
+  helpText,
+  parseArgs,
+  flagValue,
+  resolveConnection,
+  buildChildEnv,
+  modelLimitsToml,
+  limitsLine,
+  advisoryInt,
+  GROK_AUX_MODEL_VARS,
+  sanitizeModel,
+  aivoGrokHome,
+  gcOldGrokHomes,
+  findOnPath,
+  resolveGrokBin,
+  stripAnsi,
+  nonemptyEnv,
+  // native export (aivo share)
+  encodeCwdDir,
+  projectName,
+  readJsonl,
+  parseSummary,
+  findRunSession,
+  contentToBlocks,
+  normalizeUserBlocks,
+  grokMessageToShare,
+  buildSharePayload,
+  normArgs,
+  toolResult,
+};

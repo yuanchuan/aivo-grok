@@ -1,0 +1,36 @@
+{
+  "name": "aivo-grok",
+  "version": "0.2.0",
+  "description": "An aivo plugin that runs xAI's grok CLI on aivo-managed keys, models and endpoints (BYOK).",
+  "license": "MIT",
+  "author": "yuanchuan",
+  "homepage": "https://github.com/yuanchuan/aivo-grok",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yuanchuan/aivo-grok.git"
+  },
+  "keywords": [
+    "aivo",
+    "grok",
+    "xai",
+    "coding-agent",
+    "cli",
+    "byok"
+  ],
+  "bin": {
+    "aivo-grok": "bin/aivo-grok"
+  },
+  "files": [
+    "bin/aivo-grok",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check bin/aivo-grok",
+    "manifest": "node bin/aivo-grok --aivo-manifest"
+  }
+}
