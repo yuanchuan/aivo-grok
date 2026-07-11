@@ -26,7 +26,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const HOMEPAGE = 'https://github.com/yuanchuan/aivo-grok';
 
 // Env override for the wrapped binary (tests / non-PATH installs); else found on PATH.
@@ -124,7 +124,10 @@ function resolveConnection(env) {
 // the whole session runs on the user's model; defer to anything they set.
 const GROK_AUX_MODEL_VARS = [
   'GROK_SESSION_SUMMARY_MODEL',
+  // grok renamed the prompt-suggestions knob to GROK_PROMPT_SUGGESTIONS_MODEL
+  // (≥0.2.9x); keep the legacy name too so older/newer grok both stay off grok-build.
   'GROK_SUGGESTIONS_AI_MODEL',
+  'GROK_PROMPT_SUGGESTIONS_MODEL',
   'GROK_WEB_SEARCH_MODEL',
   'GROK_IMAGE_DESCRIPTION_MODEL',
 ];
@@ -195,6 +198,17 @@ function buildChildEnv(baseEnv, conn) {
   const env = { ...baseEnv };
   env.GROK_MODELS_BASE_URL = conn.baseUrl;
   env.XAI_API_KEY = conn.token;
+  // Disable grok's self-updater. aivo owns grok's binary lifecycle (`requires: grok`
+  // + `aivo grok install`), and every launch gets a FRESH throwaway GROK_HOME (below)
+  // — so grok's per-home update-check cache never persists and its auto-updater
+  // re-fires on each launch. Verified in the wild: stale launch homes held a
+  // freshly re-downloaded ~125MB `downloads/grok-<ver>` (and interrupted `.tmp`
+  // pulls), so a new grok release silently turned every `aivo grok` into a background
+  // re-download into a dir we then GC. Off process-wide (grok's documented knob);
+  // defer to a user-set value.
+  if (!nonemptyEnv(baseEnv, 'GROK_DISABLE_AUTOUPDATER')) {
+    env.GROK_DISABLE_AUTOUPDATER = '1';
+  }
   if (conn.model) {
     env.GROK_DEFAULT_MODEL = conn.model;
     for (const v of GROK_AUX_MODEL_VARS) {
@@ -494,8 +508,43 @@ function contentToBlocks(content) {
 // shows up folded. Unwrap the query to its bare text, and drop the pure env block
 // (it's injected context, not something the user typed).
 const USER_QUERY_RE = /^<user_query>\s*([\s\S]*?)\s*<\/user_query>$/;
-const ENV_ENVELOPE_RE =
-  /^<(user_info|system[_-]?reminder|environment[_-]?info|project_layout|git_status|workspace_info)>[\s\S]*<\/\1>$/;
+
+// Tag names grok injects as environment context (as their own user turn), which a
+// share viewer would otherwise render as text the user typed. Compared with `-`/`_`
+// folded together — grok mixes spellings (`<user_info>` but `<system-reminder>`).
+const ENV_CONTEXT_TAGS = new Set([
+  'user_info',
+  'system_reminder',
+  'environment_info',
+  'project_layout',
+  'project_info',
+  'git_status',
+  'workspace_info',
+  'directory_structure',
+]);
+
+// True when `text` is nothing but one or more consecutive env-context envelopes.
+// grok ≥0.2.9x bundles several sections into ONE user turn (e.g.
+// `<user_info>…</user_info>\n\n<git_status>…</git_status>`), which a single
+// whole-string envelope regex misses (it ends on the wrong tag). We consume
+// envelopes left-to-right and drop the turn only if the whole thing is envelopes —
+// so a real prompt that merely mentions one of these tags is still kept.
+function isPureEnvContext(text) {
+  let s = String(text).trim();
+  if (!s) return false;
+  let matched = false;
+  while (s) {
+    const open = s.match(/^<([A-Za-z][\w-]*)>/);
+    if (!open) return false;
+    if (!ENV_CONTEXT_TAGS.has(open[1].toLowerCase().replace(/-/g, '_'))) return false;
+    // close tag, tolerating the other `-`/`_` spelling (tag chars are regex-safe).
+    const close = s.match(new RegExp(`</${open[1].replace(/[-_]/g, '[-_]')}>`, 'i'));
+    if (!close) return false;
+    s = s.slice(close.index + close[0].length).replace(/^\s+/, '');
+    matched = true;
+  }
+  return matched;
+}
 
 function normalizeUserBlocks(blocks) {
   const out = [];
@@ -511,7 +560,7 @@ function normalizeUserBlocks(blocks) {
       if (inner) out.push({ type: 'text', text: inner });
       continue;
     }
-    if (ENV_ENVELOPE_RE.test(t)) continue; // drop grok's injected env context
+    if (isPureEnvContext(t)) continue; // drop grok's injected env context
     out.push(b);
   }
   return out;
@@ -780,6 +829,7 @@ function printConfigPreview(conn) {
     `  GROK_MODELS_BASE_URL=${conn.baseUrl}`,
     '  XAI_API_KEY=<redacted>',
     `  GROK_DEFAULT_MODEL=${conn.model}`,
+    '  GROK_DISABLE_AUTOUPDATER=1',
     `  GROK_HOME=${path.join(grokHomesBase(process.env), sanitizeModel(conn.model))}-<fresh per launch>`,
   ];
   const limits = modelLimitsToml(conn);
@@ -902,6 +952,7 @@ module.exports = {
   findRunSession,
   contentToBlocks,
   normalizeUserBlocks,
+  isPureEnvContext,
   grokMessageToShare,
   buildSharePayload,
   normArgs,

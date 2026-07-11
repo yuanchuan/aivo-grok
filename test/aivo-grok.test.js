@@ -146,6 +146,23 @@ test('buildChildEnv pins grok\'s auxiliary models to the resolved model (no grok
   assert.equal(deferred.GROK_SESSION_SUMMARY_MODEL, 'm1');
 });
 
+test('buildChildEnv disables grok\'s self-updater (fresh homes else re-download ~125MB per launch)', () => {
+  // Each launch gets a throwaway GROK_HOME, so grok's per-home update cache never
+  // persists — its auto-updater would re-fire (and re-download) on every launch when
+  // a newer grok exists. aivo owns the binary, so we turn it off. Defer to the user.
+  const env = plugin.buildChildEnv({}, { baseUrl: 'http://x/v1', token: 't', model: 'm1' });
+  assert.equal(env.GROK_DISABLE_AUTOUPDATER, '1');
+  // ...even with no model resolved (applies to every launch, not just model-pinned ones).
+  const noModel = plugin.buildChildEnv({}, { baseUrl: 'http://x/v1', token: 't' });
+  assert.equal(noModel.GROK_DISABLE_AUTOUPDATER, '1');
+  // A user who set it wins.
+  const pinned = plugin.buildChildEnv(
+    { GROK_DISABLE_AUTOUPDATER: '0' },
+    { baseUrl: 'http://x/v1', token: 't', model: 'm1' },
+  );
+  assert.equal(pinned.GROK_DISABLE_AUTOUPDATER, '0');
+});
+
 test('buildChildEnv gives each launch a fresh, isolated GROK_HOME (no shared lock → no hang/cross-talk)', () => {
   const base = { AIVO_CONFIG_DIR: '/cfg' };
   const a = plugin.buildChildEnv(base, { baseUrl: 'http://x/v1', token: 't', model: 'deepseek-v4-flash' });
@@ -262,6 +279,26 @@ test('user turns unwrap <user_query> and drop grok\'s injected <user_info> envel
   // a plain prompt (no wrapper) is left untouched
   const plain = plugin.normalizeUserBlocks([{ type: 'text', text: 'just hello' }]);
   assert.deepEqual(plain, [{ type: 'text', text: 'just hello' }]);
+});
+
+test('grok 0.2.9x bundles several context sections into ONE user turn — still dropped', () => {
+  // Real 0.2.93 shape: env context is a single user turn holding multiple envelopes
+  // (mixed `-`/`_` spellings), so the old single-envelope regex missed it and the
+  // whole block leaked into the share as if the user typed it.
+  const combined =
+    '<user_info>\nOS Version: macos\nWorkspace Path: /tmp/x\n</user_info>\n\n' +
+    '<git_status>\nOn branch main\nnothing to commit\n</git_status>';
+  assert.equal(plugin.isPureEnvContext(combined), true);
+  assert.equal(
+    plugin.grokMessageToShare({ type: 'user', content: [{ type: 'text', text: combined }] }),
+    null,
+    'the bundled env context turn should be dropped',
+  );
+  // `<system-reminder>` (hyphen spelling) on its own is dropped too.
+  assert.equal(plugin.isPureEnvContext('<system-reminder>\nskills…\n</system-reminder>'), true);
+  // A real prompt that merely mentions such a tag is NOT dropped.
+  assert.equal(plugin.isPureEnvContext('please explain this <git_status> output'), false);
+  assert.equal(plugin.isPureEnvContext('<user_info>partial with no close'), false);
 });
 
 test('grokMessageToShare maps tool calls/results and reasoning (best-effort shapes)', () => {
