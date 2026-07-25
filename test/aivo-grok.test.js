@@ -10,6 +10,22 @@ const path = require('node:path');
 const plugin = require('../bin/aivo-grok');
 const BIN = path.join(__dirname, '..', 'bin', 'aivo-grok');
 
+// Tests that launch the sh stub or assert file modes.
+const POSIX_ONLY = { skip: process.platform === 'win32' };
+// Past GROK_HOME_RETENTION_MS (7 days).
+const STALE = new Date(Date.now() - 8 * 24 * 3600e3);
+
+function tmpConfigDir(prefix = 'grokcfg-') {
+  const cfg = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const env = { AIVO_CONFIG_DIR: cfg };
+  return { cfg, env, home: plugin.grokHome(env) };
+}
+
+// grok's own on-disk shape for one trust decision.
+function trustToml(folder, decidedAt, trusted = true) {
+  return `[folders."${folder}"]\ntrusted = ${trusted}\ndecided_at = ${decidedAt}\n`;
+}
+
 test('manifest declares a coding-agent with native transcripts and the endpoint handoff', () => {
   const m = plugin.manifest();
   assert.equal(m.name, 'grok');
@@ -101,20 +117,42 @@ test('resolveConnection parses the advisory AIVO_MODEL_* limits, tolerating junk
   }
 });
 
-test('modelLimitsToml pins the limits as a [model.<id>] override, only when known', () => {
-  const both = plugin.modelLimitsToml({ model: 'm1', contextWindow: 200000, maxOutputTokens: 8192 });
-  assert.match(both, /^\[model\."m1"\]$/m);
-  assert.match(both, /^context_window = 200000$/m);
-  assert.match(both, /^max_completion_tokens = 8192$/m);
-  // Partial knowledge → only the known field; nothing known → no file at all.
-  const ctxOnly = plugin.modelLimitsToml({ model: 'm1', contextWindow: 131072 });
-  assert.match(ctxOnly, /^context_window = 131072$/m);
-  assert.doesNotMatch(ctxOnly, /max_completion_tokens/);
-  assert.equal(plugin.modelLimitsToml({ model: 'm1' }), null);
-  assert.equal(plugin.modelLimitsToml({ contextWindow: 1000 }), null);
+test('modelLimitsTable pins the limits as a [model.<id>] override, only when known', () => {
+  const both = plugin.modelLimitsTable({ model: 'm1', contextWindow: 200000, maxOutputTokens: 8192 });
+  assert.equal(both.header, '[model."m1"]');
+  assert.ok(both.body.includes('context_window = 200000'));
+  assert.ok(both.body.includes('max_completion_tokens = 8192'));
+  // Partial knowledge → only the known field; nothing known → no table at all.
+  const ctxOnly = plugin.modelLimitsTable({ model: 'm1', contextWindow: 131072 });
+  assert.ok(ctxOnly.body.includes('context_window = 131072'));
+  assert.equal(ctxOnly.body.some((l) => l.startsWith('max_completion_tokens')), false);
+  assert.equal(plugin.modelLimitsTable({ model: 'm1' }), null);
+  assert.equal(plugin.modelLimitsTable({ contextWindow: 1000 }), null);
   // Model ids land in a TOML quoted key — exotic ones must stay well-formed.
-  const exotic = plugin.modelLimitsToml({ model: 'hf:own"er\\repo', contextWindow: 4096 });
-  assert.match(exotic, /^\[model\."hf:own\\"er\\\\repo"\]$/m);
+  const exotic = plugin.modelLimitsTable({ model: 'hf:own"er\\repo', contextWindow: 4096 });
+  assert.equal(exotic.header, '[model."hf:own\\"er\\\\repo"]');
+});
+
+test('pinModelLimits rewrites only our table, keeping grok\'s own config', () => {
+  const { home } = tmpConfigDir('grokpin-');
+  const cfgToml = path.join(home, 'config.toml');
+  fs.mkdirSync(home, { recursive: true });
+  // grok's own settings: a top-level key, its sticky UI table, and a foreign model.
+  fs.writeFileSync(cfgToml, 'theme = "dark"\n\n[ui]\nscreen_mode = "minimal"\n\n[model."other"]\ncontext_window = 1\n');
+  plugin.pinModelLimits(home, { model: 'm1', contextWindow: 200000 });
+  const text = fs.readFileSync(cfgToml, 'utf8');
+  assert.match(text, /^theme = "dark"$/m, 'top-level keys survive');
+  assert.match(text, /\[ui\]\nscreen_mode = "minimal"/, "grok's sticky prefs survive");
+  assert.match(text, /\[model\."other"\]\ncontext_window = 1/, "another model's pin survives");
+  assert.match(text, /\[model\."m1"\]\ncontext_window = 200000/);
+  // Re-pinning the same values doesn't rewrite the file.
+  plugin.pinModelLimits(home, { model: 'm1', contextWindow: 200000 });
+  assert.equal(fs.readFileSync(cfgToml, 'utf8'), text);
+  // A changed limit replaces our table in place rather than appending a second one.
+  plugin.pinModelLimits(home, { model: 'm1', contextWindow: 131072 });
+  const after = fs.readFileSync(cfgToml, 'utf8');
+  assert.equal(after.match(/\[model\."m1"\]/g).length, 1);
+  assert.doesNotMatch(after, /context_window = 200000/);
 });
 
 test('buildChildEnv maps the handoff onto grok BYOK env vars', () => {
@@ -146,10 +184,9 @@ test('buildChildEnv pins grok\'s auxiliary models to the resolved model (no grok
   assert.equal(deferred.GROK_SESSION_SUMMARY_MODEL, 'm1');
 });
 
-test('buildChildEnv disables grok\'s self-updater (fresh homes else re-download ~125MB per launch)', () => {
-  // Each launch gets a throwaway GROK_HOME, so grok's per-home update cache never
-  // persists — its auto-updater would re-fire (and re-download) on every launch when
-  // a newer grok exists. aivo owns the binary, so we turn it off. Defer to the user.
+test('buildChildEnv disables grok\'s self-updater (aivo owns the grok binary)', () => {
+  // A background self-update would install a grok aivo didn't pick, into our managed
+  // home. aivo owns the binary (`requires: grok`), so we turn it off. Defer to the user.
   const env = plugin.buildChildEnv({}, { baseUrl: 'http://x/v1', token: 't', model: 'm1' });
   assert.equal(env.GROK_DISABLE_AUTOUPDATER, '1');
   // ...even with no model resolved (applies to every launch, not just model-pinned ones).
@@ -163,34 +200,30 @@ test('buildChildEnv disables grok\'s self-updater (fresh homes else re-download 
   assert.equal(pinned.GROK_DISABLE_AUTOUPDATER, '0');
 });
 
-test('buildChildEnv gives each launch a fresh, isolated GROK_HOME (no shared lock → no hang/cross-talk)', () => {
+test('buildChildEnv shares ONE stable GROK_HOME but a unique leader socket per launch', () => {
   const base = { AIVO_CONFIG_DIR: '/cfg' };
   const a = plugin.buildChildEnv(base, { baseUrl: 'http://x/v1', token: 't', model: 'deepseek-v4-flash' });
-  const b = plugin.buildChildEnv(base, { baseUrl: 'http://x/v1', token: 't', model: 'deepseek-v4-flash' });
-  // Under the per-model-prefixed grok-homes base...
-  assert.match(a.GROK_HOME, /^\/cfg\/grok-homes\/deepseek-v4-flash-/);
-  // ...but unique per launch (even same model), so two windows never share a home.
-  assert.notEqual(a.GROK_HOME, b.GROK_HOME);
-  // the leader socket lives INSIDE the per-launch home (both must be isolated).
-  assert.equal(a.GROK_LEADER_SOCKET, path.join(a.GROK_HOME, 'leader.sock'));
-  assert.notEqual(a.GROK_LEADER_SOCKET, b.GROK_LEADER_SOCKET);
-  // hf:/path-ish ids are slugged to a safe dir name
-  assert.equal(plugin.sanitizeModel('hf:owner/repo'), 'hf_owner_repo');
-  assert.match(plugin.aivoGrokHome({ AIVO_CONFIG_DIR: '/cfg' }, 'hf:o/r').split('/').pop(), /^hf_o_r-/);
-  // a user-set GROK_HOME wins
+  const b = plugin.buildChildEnv(base, { baseUrl: 'http://x/v1', token: 't', model: 'other-model' });
+  assert.equal(a.GROK_HOME, '/cfg/grok-home');
+  assert.equal(b.GROK_HOME, a.GROK_HOME, 'every launch and every model share it');
+  assert.match(a.GROK_LEADER_SOCKET, /^\/cfg\/grok-home\/leader-\d+-\d+-\d+\.sock$/);
+  assert.notEqual(a.GROK_LEADER_SOCKET, b.GROK_LEADER_SOCKET, 'no leader is inherited');
+  // a user-set GROK_HOME wins, socket included
   const pinned = plugin.buildChildEnv(
-    { GROK_HOME: '/my/grok' },
+    { GROK_HOME: '/my/grok', GROK_LEADER_SOCKET: '/my/sock' },
     { baseUrl: 'http://x/v1', token: 't', model: 'm1' },
   );
   assert.equal(pinned.GROK_HOME, '/my/grok');
+  assert.equal(pinned.GROK_LEADER_SOCKET, '/my/sock');
 });
 
-// Launch the real entry against a stub grok (via the GROK_BIN test hook) that
-// prints its GROK_HOME, so we can inspect what the plugin staged in the home.
-function launchWithStubGrok(extraEnv) {
-  const cfg = fs.mkdtempSync(path.join(os.tmpdir(), 'grokcfg-'));
+// Launch the real entry against a stub grok (GROK_BIN test hook) that prints its
+// GROK_HOME. `stubBody` (sh) lets the stub act like grok and write into the home;
+// `cfg` reuses a config dir, which is how cross-launch persistence is testable.
+function launchWithStubGrok(extraEnv, opts = {}) {
+  const cfg = opts.cfg || tmpConfigDir().cfg;
   const stub = path.join(cfg, 'fake-grok');
-  fs.writeFileSync(stub, '#!/bin/sh\nprintf \'%s\\n\' "$GROK_HOME"\n');
+  fs.writeFileSync(stub, `#!/bin/sh\n${opts.stubBody || ''}\nprintf '%s\\n' "$GROK_HOME"\n`);
   fs.chmodSync(stub, 0o755);
   const r = spawnSync(process.execPath, [BIN], {
     encoding: 'utf8',
@@ -209,7 +242,7 @@ function launchWithStubGrok(extraEnv) {
   return r.stdout.trim();
 }
 
-test('launch writes the model-limits config.toml into the fresh GROK_HOME', { skip: process.platform === 'win32' }, () => {
+test('launch pins the model limits in the managed home\'s config.toml', POSIX_ONLY, () => {
   const home = launchWithStubGrok({
     AIVO_MODEL_CONTEXT_WINDOW: '200000',
     AIVO_MODEL_MAX_OUTPUT_TOKENS: '8192',
@@ -220,25 +253,150 @@ test('launch writes the model-limits config.toml into the fresh GROK_HOME', { sk
   assert.match(toml, /^max_completion_tokens = 8192$/m);
 });
 
-test('launch leaves config.toml absent when aivo provides no limits (grok defaults stand)', { skip: process.platform === 'win32' }, () => {
+test('launch leaves config.toml absent when aivo provides no limits (grok defaults stand)', POSIX_ONLY, () => {
   const home = launchWithStubGrok({});
   assert.equal(fs.existsSync(path.join(home, 'config.toml')), false);
 });
 
-test('gcOldGrokHomes removes only homes older than the retention window', () => {
-  const fs2 = require('node:fs');
-  const cfg = fs2.mkdtempSync(path.join(os.tmpdir(), 'grokgc-'));
+test('launches share the managed home, so grok\'s own state persists', POSIX_ONLY, () => {
+  const { cfg, home } = tmpConfigDir();
+  // Launch 1 acts like grok approving this folder.
+  const first = launchWithStubGrok({}, {
+    cfg,
+    stubBody: `printf '[folders."/proj/p"]\\ntrusted = true\\ndecided_at = 5\\n' > "$GROK_HOME/${plugin.TRUST_FILE}"`,
+  });
+  const second = launchWithStubGrok({}, { cfg });
+  assert.equal(second, first, 'same home across launches');
+  assert.equal(second, home);
+  assert.match(fs.readFileSync(path.join(second, plugin.TRUST_FILE), 'utf8'), /\/proj\/p/);
+  assert.equal(plugin.trustedFolderCount(home), 1);
+});
+
+test('gcStaleState reaps stale legacy homes and sockets, never the managed home', () => {
+  const { cfg, env, home } = tmpConfigDir('grokgc-');
   const base = path.join(cfg, 'grok-homes');
-  fs2.mkdirSync(base, { recursive: true });
   const fresh = path.join(base, 'm-fresh');
   const old = path.join(base, 'm-old');
-  fs2.mkdirSync(fresh);
-  fs2.mkdirSync(old);
-  const eightDays = 8 * 24 * 60 * 60 * 1000;
-  fs2.utimesSync(old, new Date(Date.now() - eightDays), new Date(Date.now() - eightDays));
-  plugin.gcOldGrokHomes({ AIVO_CONFIG_DIR: cfg }, Date.now());
-  assert.equal(fs2.existsSync(fresh), true, 'recent home kept');
-  assert.equal(fs2.existsSync(old), false, 'stale home removed');
+  fs.mkdirSync(fresh, { recursive: true });
+  fs.mkdirSync(old, { recursive: true });
+  fs.utimesSync(old, STALE, STALE);
+  // The managed home holds real user state — it must survive any age, while a crashed
+  // launch's leftover socket is swept.
+  fs.mkdirSync(path.join(home, 'sessions'), { recursive: true });
+  const deadSock = path.join(home, 'leader-1-2-3.sock');
+  fs.writeFileSync(deadSock, '');
+  fs.utimesSync(deadSock, STALE, STALE);
+  fs.utimesSync(home, STALE, STALE);
+
+  plugin.gcStaleState(env, Date.now());
+  assert.equal(fs.existsSync(fresh), true, 'recent legacy home kept');
+  assert.equal(fs.existsSync(old), false, 'stale legacy home removed');
+  assert.equal(fs.existsSync(home), true, 'managed home never reaped');
+  assert.equal(fs.existsSync(deadSock), false, 'stale leader socket swept');
+});
+
+// --- migration off the pre-0.5.0 throwaway homes -------------------------------
+
+test('TOML tables round-trip: preamble, unknown fields and foreign tables survive', () => {
+  const text =
+    'theme = "dark"\n\n[folders."/a"]\ntrusted = true\ndecided_at = 100\nfuture_field = "keep me"\n\n[ui]\nscreen_mode = "minimal"\n';
+  const parsed = plugin.parseTomlTables(text);
+  assert.deepEqual(parsed.preamble, ['theme = "dark"']);
+  assert.deepEqual([...parsed.tables.keys()], ['[folders."/a"]', '[ui]']);
+  const out = plugin.serializeTomlTables(parsed);
+  assert.match(out, /future_field = "keep me"/);
+  // Stable under a second pass — it's what the next launch (and grok) reads back.
+  assert.equal(plugin.serializeTomlTables(plugin.parseTomlTables(out)), out);
+});
+
+test('mergeTrustStores keeps the newest decision per folder (untrust included)', POSIX_ONLY, () => {
+  const { cfg, home } = tmpConfigDir('groktrust-');
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, plugin.TRUST_FILE), trustToml('/proj/a', 100) + trustToml('/proj/b', 100));
+
+  const legacy = path.join(cfg, 'legacy-trust.toml');
+  fs.writeFileSync(
+    legacy,
+    trustToml('/proj/a', 200, false) + // later untrust wins
+      trustToml('/proj/b', 50) + // older copy loses
+      trustToml('/proj/c', 150), // brand new
+  );
+  assert.equal(plugin.mergeTrustStores(home, [legacy]), true);
+  const text = fs.readFileSync(path.join(home, plugin.TRUST_FILE), 'utf8');
+  assert.match(text, /\[folders\."\/proj\/a"\]\ntrusted = false\ndecided_at = 200/);
+  assert.match(text, /\[folders\."\/proj\/b"\]\ntrusted = true\ndecided_at = 100/);
+  assert.match(text, /\[folders\."\/proj\/c"\]/);
+  assert.equal(fs.statSync(path.join(home, plugin.TRUST_FILE)).mode & 0o777, 0o600, 'store stays private');
+  assert.equal(plugin.trustedFolderCount(home), 2, 'the untrusted folder is not counted');
+  // Merging the same decisions again doesn't rewrite the file.
+  plugin.mergeTrustStores(home, [legacy]);
+  assert.equal(fs.readFileSync(path.join(home, plugin.TRUST_FILE), 'utf8'), text);
+  assert.equal(plugin.mergeTrustStores(home, [path.join(cfg, 'nope.toml')]), false);
+});
+
+test('migration folds legacy homes (trust + sessions) into the managed home, once', () => {
+  const { cfg, env, home } = tmpConfigDir('grokmig-');
+  // v0.4.0's separate trust store...
+  fs.mkdirSync(path.join(cfg, 'grok-shared'), { recursive: true });
+  fs.writeFileSync(path.join(cfg, 'grok-shared', plugin.TRUST_FILE), trustToml('/proj/from-store', 10));
+  // ...plus a dead per-launch home with its own decision and a recorded session.
+  const legacy = path.join(cfg, 'grok-homes', 'm1-999999-1784000000000-1');
+  const sess = path.join(legacy, 'sessions', '%2Ftmp%2Fp', 'sess-old');
+  fs.mkdirSync(sess, { recursive: true });
+  fs.writeFileSync(path.join(sess, 'chat_history.jsonl'), '{}\n');
+  fs.writeFileSync(path.join(legacy, plugin.TRUST_FILE), trustToml('/proj/from-home', 20));
+
+  assert.equal(plugin.migrateLegacyHomes(env), 1, 'one session moved');
+  assert.equal(fs.existsSync(path.join(cfg, 'grok-shared')), false, "v0.4.0's store is dropped once merged");
+  assert.equal(fs.existsSync(path.join(home, 'sessions', '%2Ftmp%2Fp', 'sess-old', 'chat_history.jsonl')), true);
+  const trust = fs.readFileSync(path.join(home, plugin.TRUST_FILE), 'utf8');
+  assert.match(trust, /from-store/);
+  assert.match(trust, /from-home/);
+  assert.equal(plugin.sessionCount(home), 1);
+  // Marker makes it a one-shot: a later launch does no work at all.
+  assert.equal(fs.existsSync(path.join(home, plugin.MIGRATION_MARKER)), true);
+  assert.equal(plugin.migrateLegacyHomes(env), null);
+});
+
+test('migration defers a LIVE legacy home and stays retryable (old plugin still running)', () => {
+  const { cfg, env, home } = tmpConfigDir('grokmig-');
+  // Home name encodes our own (very much alive) pid.
+  const live = path.join(cfg, 'grok-homes', `m1-${process.pid}-1784000000000-1`);
+  const sess = path.join(live, 'sessions', '%2Ftmp%2Fp', 'sess-live');
+  fs.mkdirSync(sess, { recursive: true });
+  fs.writeFileSync(path.join(live, plugin.TRUST_FILE), trustToml('/proj/live', 30));
+
+  assert.equal(plugin.migrateLegacyHomes(env), 0, 'a live run keeps its session dir');
+  assert.equal(fs.existsSync(sess), true);
+  // Its trust decision is still adopted — merging a file is safe, moving dirs is not.
+  assert.match(fs.readFileSync(path.join(home, plugin.TRUST_FILE), 'utf8'), /\/proj\/live/);
+  // No marker, so the deferred home is retried on the next launch.
+  assert.equal(fs.existsSync(path.join(home, plugin.MIGRATION_MARKER)), false);
+});
+
+test('launch migrates on first run, so a pre-upgrade approval is not re-asked', POSIX_ONLY, () => {
+  const { cfg } = tmpConfigDir();
+  const legacy = path.join(cfg, 'grok-homes', 'm1-999999-1784000000000-1');
+  fs.mkdirSync(legacy, { recursive: true });
+  fs.writeFileSync(path.join(legacy, plugin.TRUST_FILE), trustToml('/proj/pre-upgrade', 42));
+  fs.utimesSync(legacy, STALE, STALE); // also due for GC this launch
+
+  const home = launchWithStubGrok({}, { cfg });
+  assert.match(fs.readFileSync(path.join(home, plugin.TRUST_FILE), 'utf8'), /\/proj\/pre-upgrade/);
+  assert.equal(fs.existsSync(legacy), false, 'harvested before the GC dropped it');
+});
+
+test('a user-pinned GROK_HOME is never written to', POSIX_ONLY, () => {
+  const { cfg, env } = tmpConfigDir();
+  const mine = fs.mkdtempSync(path.join(os.tmpdir(), 'mygrok-'));
+  const home = launchWithStubGrok(
+    { GROK_HOME: mine, AIVO_MODEL_CONTEXT_WINDOW: '200000' },
+    { cfg },
+  );
+  assert.equal(home, mine);
+  assert.equal(fs.existsSync(path.join(mine, 'config.toml')), false, 'their config is untouched');
+  assert.equal(fs.existsSync(path.join(mine, plugin.MIGRATION_MARKER)), false);
+  assert.equal(fs.existsSync(plugin.grokHome(env)), false, 'no managed home created');
 });
 
 test('encodeCwdDir matches grok\'s url-encoded session dir', () => {
@@ -407,9 +565,10 @@ test('--aivo-export-transcript emits a valid grok SharePayload', () => {
   assert.ok(p.meta.served_at);
 });
 
-test('--aivo-export-transcript finds a session living under a per-model GROK_HOME (no GROK_HOME passed)', () => {
-  // Mirrors the real share invocation: aivo runs the export with AIVO_CONFIG_DIR
-  // but no GROK_HOME, while the run's session lives under grok-homes/<model>/.
+test('--aivo-export-transcript still finds a session left in a legacy throwaway home', () => {
+  // Mirrors the real share invocation: aivo runs the export with AIVO_CONFIG_DIR but
+  // no GROK_HOME. A session that migration couldn't move (live pid, failed rename)
+  // still lives under a pre-0.5.0 grok-homes/<...>/ dir and must stay findable.
   const cfg = fs.mkdtempSync(path.join(os.tmpdir(), 'grokcfg-'));
   const home = path.join(cfg, 'grok-homes', 'deepseek-v4-flash');
   const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'grokwd-')));

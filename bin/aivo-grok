@@ -10,7 +10,7 @@
 //   - AIVO_KEY_MODEL — the model aivo resolved for this run, if any;
 //   - AIVO_MODEL_CONTEXT_WINDOW / AIVO_MODEL_MAX_OUTPUT_TOKENS — the model's
 //     real limits, advisory, present only when aivo knows them (we pin them in
-//     grok's per-launch config.toml — see modelLimitsToml).
+//     the managed home's config.toml — see pinModelLimits).
 // grok speaks BYOK through env vars: GROK_MODELS_BASE_URL points its inference +
 // model-list at our gateway, XAI_API_KEY is the bearer, GROK_DEFAULT_MODEL picks
 // the model. With a custom models base grok uses API-key auth (no `grok login`)
@@ -26,7 +26,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const VERSION = '0.3.0';
+const VERSION = '0.5.0';
 const HOMEPAGE = 'https://github.com/yuanchuan/aivo-grok';
 
 // Env override for the wrapped binary (tests / non-PATH installs); else found on PATH.
@@ -140,53 +140,269 @@ function aivoConfigDir(env) {
   );
 }
 
-// Root holding aivo-managed per-model grok homes.
-function grokHomesBase(env) {
+// --- the grok home ------------------------------------------------------------
+//
+// ONE stable home for every launch. grok keeps sessions (`--resume`/`-c`), folder
+// trust, memory and installed plugins in there, so the pre-0.5.0 fresh-per-launch
+// home left every run amnesiac — even grok's own `grok --resume <id>` exit hint
+// pointed at a directory nothing would reopen. Only the leader socket stays
+// per-launch: grok's leader is opt-in (`[cli] use_leader`), and a socket name shared
+// with the next launch is what used to hang it (grok <=0.2.9x; clean on 0.2.112).
+function grokHome(env) {
+  return path.join(aivoConfigDir(env), 'grok-home');
+}
+
+// Pre-0.5.0 throwaway homes, migrated into the stable one and then reaped.
+function legacyHomesBase(env) {
   return path.join(aivoConfigDir(env), 'grok-homes');
 }
 
-// Filesystem-safe slug for a model id (e.g. `hf:owner/repo` → `hf_owner_repo`).
-function sanitizeModel(model) {
-  return String(model).replace(/[^A-Za-z0-9._-]/g, '_') || 'default';
+function trustStore(home) {
+  return path.join(home, TRUST_FILE);
 }
 
-// A FRESH GROK_HOME for this launch (see buildChildEnv). pid+time+counter makes it
-// unique; the model prefix keeps it readable. Each launch gets its own so grok's
-// lingering daemon never shares a home/lock with the next run.
-let homeSeq = 0;
-function aivoGrokHome(env, model) {
-  homeSeq += 1;
-  return path.join(
-    grokHomesBase(env),
-    `${sanitizeModel(model)}-${process.pid}-${Date.now()}-${homeSeq}`,
-  );
+function sessionsDir(home) {
+  return path.join(home, 'sessions');
 }
 
-// Launch homes are kept (so `aivo share` can read a recent run) but GC'd past this
-// age so they don't accumulate forever.
+// Directory / entry names under `dir`, empty when it doesn't exist.
+function readdirDirs(dir) {
+  try {
+    return fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name);
+  } catch {
+    return [];
+  }
+}
+
+function readdirNames(dir) {
+  try {
+    return fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+let socketSeq = 0;
+function launchLeaderSocket(home) {
+  socketSeq += 1;
+  return path.join(home, `leader-${process.pid}-${Date.now()}-${socketSeq}.sock`);
+}
+
 const GROK_HOME_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
-// Best-effort: drop launch homes older than the retention window. Concurrent runs'
-// homes are far younger than the cutoff, so this never removes a live one.
-function gcOldGrokHomes(env, nowMs) {
-  const base = grokHomesBase(env);
-  let entries;
-  try {
-    entries = fs.readdirSync(base, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const e of entries) {
-    if (!e.isDirectory()) continue;
-    const dir = path.join(base, e.name);
+// Best-effort sweep of dead state: legacy homes (kept a week so `aivo share` can still
+// read a recent run) and leader sockets orphaned by crashed launches.
+function gcStaleState(env, nowMs) {
+  const base = legacyHomesBase(env);
+  for (const name of readdirDirs(base)) {
+    const dir = path.join(base, name);
     try {
       if (nowMs - fs.statSync(dir).mtimeMs > GROK_HOME_RETENTION_MS) {
         fs.rmSync(dir, { recursive: true, force: true });
       }
     } catch {
-      /* ignore — a concurrent run may be writing it */
+      /* a concurrent run may be writing it */
     }
   }
+  try {
+    fs.rmdirSync(base); // once the last legacy home goes, later sweeps cost one ENOENT
+  } catch {
+    /* still populated, or never existed */
+  }
+  const home = grokHome(env);
+  for (const name of readdirNames(home)) {
+    if (!/^leader-.*\.sock$/.test(name)) continue;
+    try {
+      const sock = path.join(home, name);
+      if (nowMs - fs.statSync(sock).mtimeMs > GROK_HOME_RETENTION_MS) fs.unlinkSync(sock);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+// --- TOML tables ---------------------------------------------------------------
+//
+// Both files we touch (`config.toml`, `trusted_folders.toml`) are flat tables in the
+// shape grok writes. We parse just far enough to replace ONE table and leave the rest
+// — grok's own settings, fields we don't model — verbatim.
+const TABLE_HEADER_RE = /^\s*\[[^\]]+\]\s*$/;
+const TRUST_FILE = 'trusted_folders.toml';
+
+function parseTomlTables(text) {
+  const preamble = [];
+  const tables = new Map();
+  let cur = null;
+  for (const raw of String(text).split('\n')) {
+    const line = raw.replace(/\s+$/, '');
+    if (TABLE_HEADER_RE.test(line)) {
+      cur = { header: line.trim(), body: [] };
+      tables.set(cur.header, cur);
+    } else if (!line.trim()) {
+      /* blank — re-added on serialize */
+    } else if (cur) {
+      cur.body.push(line);
+    } else {
+      preamble.push(line); // top-level keys grok wrote before any table
+    }
+  }
+  return { preamble, tables };
+}
+
+function serializeTomlTables({ preamble, tables }) {
+  const out = [...preamble];
+  for (const t of tables.values()) {
+    if (out.length) out.push('');
+    out.push(t.header, ...t.body);
+  }
+  out.push('');
+  return out.join('\n');
+}
+
+function readTomlTables(file) {
+  try {
+    return parseTomlTables(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return { preamble: [], tables: new Map() };
+  }
+}
+
+// The raw text of a scalar field in a table body, e.g. `trusted = true` → `true`.
+function tableField(table, name) {
+  for (const line of table.body) {
+    const eq = line.indexOf('=');
+    if (eq > 0 && line.slice(0, eq).trim() === name) return line.slice(eq + 1).trim();
+  }
+  return undefined;
+}
+
+function writeFileAtomic(file, text, mode) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(tmp, text, mode ? { mode } : undefined);
+    fs.renameSync(tmp, file);
+    return true;
+  } catch {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+    return false;
+  }
+}
+
+// Apply `mutate` to a TOML file's tables. True once the file holds the result —
+// including when it already did, so an unchanged launch doesn't rewrite it. Two
+// launches racing can lose an update (every write is a tmp + atomic rename, so never
+// a torn file); the next launch re-applies.
+function updateTomlTables(file, mutate, mode) {
+  const parsed = readTomlTables(file);
+  const before = serializeTomlTables(parsed);
+  mutate(parsed.tables);
+  const text = serializeTomlTables(parsed);
+  return text === before || writeFileAtomic(file, text, mode);
+}
+
+// --- one-time migration off the throwaway homes --------------------------------
+
+const MIGRATION_MARKER = '.aivo-migrated-v1';
+
+// Newest decision per folder wins, so a later untrust beats an earlier trust.
+function mergeTrustStores(home, files) {
+  const incoming = files.flatMap((f) => [...readTomlTables(f).tables]);
+  if (!incoming.length) return false;
+  const at = (t) => Number(tableField(t, 'decided_at')) || 0;
+  return updateTomlTables(
+    trustStore(home),
+    (tables) => {
+      for (const [header, table] of incoming) {
+        const prev = tables.get(header);
+        if (!prev || at(table) >= at(prev)) tables.set(header, table);
+      }
+    },
+    0o600, // grok keeps this file private
+  );
+}
+
+// `<model>-<pid>-<ts>-<n>`: a live pid means a launch on the old plugin version still
+// owns that home, so leave its sessions alone (and see migrateLegacyHomes' marker).
+function legacyHomeIsLive(name) {
+  const m = name.match(/-(\d+)-\d+-\d+$/);
+  if (!m) return false;
+  try {
+    process.kill(Number(m[1]), 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function migrateSessions(legacyHome, home) {
+  let moved = 0;
+  for (const cwd of readdirDirs(sessionsDir(legacyHome))) {
+    const src = path.join(sessionsDir(legacyHome), cwd);
+    const dest = path.join(sessionsDir(home), cwd);
+    for (const name of readdirDirs(src)) {
+      if (fs.existsSync(path.join(dest, name))) continue; // session ids are unique
+      try {
+        fs.mkdirSync(dest, { recursive: true });
+        fs.renameSync(path.join(src, name), path.join(dest, name));
+        moved += 1;
+      } catch {
+        /* cross-device or a live writer — allSessionRoots still finds it */
+      }
+    }
+  }
+  return moved;
+}
+
+// Fold the pre-0.5.0 homes (and v0.4.0's separate trust store) into the stable home so
+// upgrading isn't a reset. Returns sessions moved, or null when it already ran.
+function migrateLegacyHomes(env) {
+  const home = grokHome(env);
+  if (fs.existsSync(path.join(home, MIGRATION_MARKER))) return null;
+  const base = legacyHomesBase(env);
+  const legacy = readdirDirs(base);
+  const sharedDir = path.join(aivoConfigDir(env), 'grok-shared'); // v0.4.0's store
+  const stores = [path.join(sharedDir, TRUST_FILE), ...legacy.map((n) => path.join(base, n, TRUST_FILE))];
+  if (mergeTrustStores(home, stores)) {
+    try {
+      fs.rmSync(sharedDir, { recursive: true, force: true }); // nothing reads it now
+    } catch {
+      /* inert either way */
+    }
+  }
+  let moved = 0;
+  let deferred = 0;
+  for (const name of legacy) {
+    if (legacyHomeIsLive(name)) deferred += 1;
+    else moved += migrateSessions(path.join(base, name), home);
+  }
+  // Only claim done when nothing was deferred, so a live home is retried next launch.
+  if (!deferred) writeFileAtomic(path.join(home, MIGRATION_MARKER), `${new Date().toISOString()}\n`);
+  return moved;
+}
+
+// What the home remembers — sessions `--resume` can see, folders grok won't re-ask about.
+function sessionCount(home) {
+  let n = 0;
+  for (const cwd of readdirDirs(sessionsDir(home))) {
+    n += readdirDirs(path.join(sessionsDir(home), cwd)).length;
+  }
+  return n;
+}
+
+function trustedFolderCount(home) {
+  let n = 0;
+  for (const [header, table] of readTomlTables(trustStore(home)).tables) {
+    if (header.startsWith('[folders.') && tableField(table, 'trusted') === 'true') n += 1;
+  }
+  return n;
 }
 
 // Map aivo's endpoint handoff onto grok's BYOK env vars, returning a fresh child
@@ -198,14 +414,9 @@ function buildChildEnv(baseEnv, conn) {
   const env = { ...baseEnv };
   env.GROK_MODELS_BASE_URL = conn.baseUrl;
   env.XAI_API_KEY = conn.token;
-  // Disable grok's self-updater. aivo owns grok's binary lifecycle (`requires: grok`
-  // + `aivo grok install`), and every launch gets a FRESH throwaway GROK_HOME (below)
-  // — so grok's per-home update-check cache never persists and its auto-updater
-  // re-fires on each launch. Verified in the wild: stale launch homes held a
-  // freshly re-downloaded ~125MB `downloads/grok-<ver>` (and interrupted `.tmp`
-  // pulls), so a new grok release silently turned every `aivo grok` into a background
-  // re-download into a dir we then GC. Off process-wide (grok's documented knob);
-  // defer to a user-set value.
+  // Disable grok's self-updater: aivo owns grok's binary lifecycle (`requires: grok` +
+  // `aivo grok install`), so an update would install a grok aivo didn't pick. Defer to
+  // a user-set value.
   if (!nonemptyEnv(baseEnv, 'GROK_DISABLE_AUTOUPDATER')) {
     env.GROK_DISABLE_AUTOUPDATER = '1';
   }
@@ -218,50 +429,39 @@ function buildChildEnv(baseEnv, conn) {
     if (!nonemptyEnv(baseEnv, 'GROK_GOAL_USE_CURRENT_MODEL_ONLY')) {
       env.GROK_GOAL_USE_CURRENT_MODEL_ONLY = '1';
     }
-    // Session isolation + reliability. grok daemonizes a leader that outlives the
-    // invocation and holds a lock under its home AND binds a shared leader socket;
-    // with the defaults, the next launch (and any second window) blocks on that
-    // lock/handshake — intermittent startup hangs, and a second window inheriting
-    // the first's key. Verified fix: give every launch its OWN fresh GROK_HOME and
-    // a leader socket *inside* it, so nothing is shared and concurrent sessions on
-    // different keys run independently. (Isolating only one of the two still hangs;
-    // both together = reliable.) Defer to user-set values.
+    // Stable home, per-launch socket (see the grok-home section). Defer to user-set values.
     if (!nonemptyEnv(baseEnv, 'GROK_HOME')) {
-      const home = aivoGrokHome(baseEnv, conn.model);
+      const home = grokHome(baseEnv);
       env.GROK_HOME = home;
       if (!nonemptyEnv(baseEnv, 'GROK_LEADER_SOCKET')) {
-        env.GROK_LEADER_SOCKET = path.join(home, 'leader.sock');
+        env.GROK_LEADER_SOCKET = launchLeaderSocket(home);
       }
     }
   }
   return env;
 }
 
-// grok can't learn a model's true limits from the gateway's `/v1/models` — it
-// parses its own `context_window` field, not the `context_length` aivo serves,
-// and falls back to a hardcoded guess ("prefetched model missing context_window,
-// inheriting from hardcoded default") — so auto-compaction fires at the wrong
-// point and responses may truncate. aivo hands the real limits over as advisory
-// env (AIVO_MODEL_CONTEXT_WINDOW / AIVO_MODEL_MAX_OUTPUT_TOKENS); pin them via
-// grok's own knob: a `[model."<id>"]` override in the launch home's config.toml
-// (highest priority in grok's model resolution — merged over the /v1/models
-// prefetch, so only these two fields change). Returns the TOML text, or null
-// when aivo sent no limits (absent vars mean aivo doesn't know — grok's
-// defaults stand, per the protocol).
-function modelLimitsToml(conn) {
-  const fields = [];
-  if (conn.contextWindow) fields.push(`context_window = ${conn.contextWindow}`);
-  if (conn.maxOutputTokens) fields.push(`max_completion_tokens = ${conn.maxOutputTokens}`);
-  if (!fields.length || !conn.model) return null;
+// grok can't learn a model's true limits from the gateway's `/v1/models` — it parses
+// its own `context_window` field, not the `context_length` aivo serves, and falls back
+// to a hardcoded guess, so auto-compaction fires at the wrong point. Pin them via
+// grok's own knob: a `[model."<id>"]` table in the home's config.toml (highest priority
+// in its model resolution). Null when aivo sent no limits — then grok's defaults stand.
+function modelLimitsTable(conn) {
+  const body = [];
+  if (conn.contextWindow) body.push(`context_window = ${conn.contextWindow}`);
+  if (conn.maxOutputTokens) body.push(`max_completion_tokens = ${conn.maxOutputTokens}`);
+  if (!body.length || !conn.model) return null;
   // TOML basic-string escape for the quoted model-id key.
   const id = String(conn.model).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  return [
-    "# Written by aivo-grok for this launch: the resolved model's real limits",
-    "# (aivo's AIVO_MODEL_* handoff), so grok doesn't assume a default window.",
-    `[model."${id}"]`,
-    ...fields,
-    '',
-  ].join('\n');
+  return { header: `[model."${id}"]`, body };
+}
+
+// config.toml is shared: it accumulates one table per model AND holds grok's own
+// settings (e.g. `[ui] screen_mode`), so replace only ours.
+function pinModelLimits(home, conn) {
+  const table = modelLimitsTable(conn);
+  if (!table) return false;
+  return updateTomlTables(path.join(home, 'config.toml'), (tables) => tables.set(table.header, table));
 }
 
 // Human-readable limits summary for doctor / --aivo-print-config.
@@ -272,6 +472,13 @@ function limitsLine(conn) {
   return parts.length
     ? `${parts.join(' · ')} tokens (pinned for grok)`
     : '(not provided — grok defaults apply)';
+}
+
+// What the managed home remembers (doctor / --aivo-print-config).
+function homeStateLine(home) {
+  const s = sessionCount(home);
+  const t = trustedFolderCount(home);
+  return `${s} session${s === 1 ? '' : 's'} · ${t} trusted folder${t === 1 ? '' : 's'}`;
 }
 
 // --- subprocess ---------------------------------------------------------------
@@ -288,10 +495,7 @@ function runCapture(bin, args, env) {
 
 // Launch grok with our BYOK env, inheriting stdio, and exit with its code. The
 // transcript for `aivo share` is produced on demand later via
-// `--aivo-export-transcript` (native mode) — nothing to write here. grok's leader
-// lives under the per-model GROK_HOME (see buildChildEnv) and is reused by later
-// same-model launches; we don't tear it down (a concurrent same-model window may
-// share it).
+// `--aivo-export-transcript` (native mode) — nothing to write here.
 function launchGrok(grokBin, passthrough, childEnv) {
   const result = spawnSync(grokBin, passthrough, { stdio: 'inherit', env: childEnv });
   if (result.error) {
@@ -314,14 +518,6 @@ function launchGrok(grokBin, passthrough, childEnv) {
 // `aivo-grok --aivo-export-transcript --cwd <cwd> --ts <ts>`; we find the session
 // that ran in <cwd> nearest <ts> and emit one `SharePayload` JSON labeled
 // `source: grok`. Tool I/O mapping is best-effort over grok's block shapes.
-
-function grokHome(env) {
-  return nonemptyEnv(env || process.env, 'GROK_HOME') || path.join(os.homedir(), '.grok');
-}
-
-function sessionsRoot(env) {
-  return path.join(grokHome(env), 'sessions');
-}
 
 // Resolve a path through symlinks (so /tmp → /private/tmp on macOS) before
 // encoding the cwd dir, matching how grok records the session's cwd.
@@ -380,22 +576,18 @@ function summaryTimeMs(summary) {
   return Number.isFinite(t) ? t : 0;
 }
 
-// Every `sessions/` root to search: the default/user GROK_HOME plus each aivo
-// per-model home (we isolate runs per model, so a run's session lives under one of
-// those — the export invocation doesn't know which model, so we scan them all).
+// Every `sessions/` root to search: the pinned/default GROK_HOME, our managed home, and
+// any pre-0.5.0 home migration couldn't drain (live pid, failed rename).
 function allSessionRoots(env) {
-  const roots = [sessionsRoot(env)];
-  const base = grokHomesBase(env);
-  let homes;
-  try {
-    homes = fs.readdirSync(base, { withFileTypes: true });
-  } catch {
-    homes = [];
-  }
-  for (const h of homes) {
-    if (h.isDirectory()) roots.push(path.join(base, h.name, 'sessions'));
-  }
-  return roots;
+  const pinned = nonemptyEnv(env || process.env, 'GROK_HOME') || path.join(os.homedir(), '.grok');
+  const base = legacyHomesBase(env);
+  return [
+    ...new Set([
+      sessionsDir(pinned),
+      sessionsDir(grokHome(env)),
+      ...readdirDirs(base).map((n) => sessionsDir(path.join(base, n))),
+    ]),
+  ];
 }
 
 // Find the grok session for this run across all session roots: prefer each root's
@@ -780,6 +972,10 @@ function doctor() {
     process.stdout.write(`✓ aivo: ${stripAnsi(av.stdout).trim() || 'found'}\n`);
   }
 
+  const home = grokHome(process.env);
+  process.stdout.write(`✓ home: ${home}\n`);
+  process.stdout.write(`  remembers: ${homeStateLine(home)}\n`);
+
   try {
     const conn = resolveConnection();
     process.stdout.write('✓ upstream: aivo endpoint (routed; usage counted)\n');
@@ -815,6 +1011,7 @@ function install() {
 
 function printConfigPreview(conn) {
   const bin = resolveGrokBin() || '(grok not found on PATH)';
+  const home = grokHome(process.env);
   const lines = [
     'aivo-grok — dry run (nothing launched)',
     '',
@@ -823,6 +1020,8 @@ function printConfigPreview(conn) {
     `Model:     ${conn.model}`,
     `Limits:    ${limitsLine(conn)}`,
     'Auth:      XAI_API_KEY (per-launch bearer; secret stays in aivo)',
+    `Home:      ${home}`,
+    `           ${homeStateLine(home)}`,
     `grok:      ${bin}`,
     '',
     'Environment handed to grok:',
@@ -830,20 +1029,32 @@ function printConfigPreview(conn) {
     '  XAI_API_KEY=<redacted>',
     `  GROK_DEFAULT_MODEL=${conn.model}`,
     '  GROK_DISABLE_AUTOUPDATER=1',
-    `  GROK_HOME=${path.join(grokHomesBase(process.env), sanitizeModel(conn.model))}-<fresh per launch>`,
+    `  GROK_HOME=${home}`,
+    `  GROK_LEADER_SOCKET=${path.join(home, 'leader-<unique per launch>.sock')}`,
   ];
-  const limits = modelLimitsToml(conn);
-  if (limits) {
+  const table = modelLimitsTable(conn);
+  if (table) {
     lines.push('', 'Model limits pinned in <GROK_HOME>/config.toml:');
-    for (const l of limits.trimEnd().split('\n')) {
-      if (!l.startsWith('#')) lines.push(`  ${l}`);
-    }
+    lines.push(`  ${table.header}`, ...table.body.map((l) => `  ${l}`));
   }
   lines.push('');
   process.stdout.write(lines.join('\n'));
 }
 
 // --- bridge + main ------------------------------------------------------------
+
+// Everything the managed home needs before grok starts. All best-effort: grok recreates
+// what it must, and each step re-runs next launch.
+function prepareManagedHome(env, home, conn) {
+  try {
+    fs.mkdirSync(home, { recursive: true });
+  } catch {
+    return;
+  }
+  migrateLegacyHomes(env);
+  pinModelLimits(home, conn);
+  gcStaleState(env, Date.now());
+}
 
 function bridge(argv) {
   const opts = parseArgs(argv);
@@ -872,21 +1083,9 @@ function bridge(argv) {
     );
   }
   const childEnv = buildChildEnv(process.env, conn);
-  // Create this launch's home up front (so grok can bind the leader socket inside
-  // it) and sweep stale ones. Skipped when the user pinned their own GROK_HOME.
+  // A user-pinned GROK_HOME is theirs: never written to, never migrated out of.
   if (!nonemptyEnv(process.env, 'GROK_HOME') && childEnv.GROK_HOME) {
-    gcOldGrokHomes(process.env, Date.now());
-    try {
-      fs.mkdirSync(childEnv.GROK_HOME, { recursive: true });
-      // Pin the model's real limits in this launch's config.toml so grok's
-      // auto-compaction tracks the actual window instead of its built-in guess.
-      // Only homes we created: a user-pinned GROK_HOME (and its config.toml,
-      // where they set their own [model.*] overrides) is never written to.
-      const limits = modelLimitsToml(conn);
-      if (limits) fs.writeFileSync(path.join(childEnv.GROK_HOME, 'config.toml'), limits);
-    } catch {
-      /* grok will create it; socket bind may still race, best-effort */
-    }
+    prepareManagedHome(process.env, childEnv.GROK_HOME, conn);
   }
   launchGrok(grokBin, opts.passthrough, childEnv);
 }
@@ -933,13 +1132,22 @@ module.exports = {
   flagValue,
   resolveConnection,
   buildChildEnv,
-  modelLimitsToml,
+  modelLimitsTable,
+  pinModelLimits,
   limitsLine,
   advisoryInt,
   GROK_AUX_MODEL_VARS,
-  sanitizeModel,
-  aivoGrokHome,
-  gcOldGrokHomes,
+  // the stable managed home + its state
+  TRUST_FILE,
+  MIGRATION_MARKER,
+  grokHome,
+  gcStaleState,
+  parseTomlTables,
+  serializeTomlTables,
+  mergeTrustStores,
+  migrateLegacyHomes,
+  trustedFolderCount,
+  sessionCount,
   findOnPath,
   resolveGrokBin,
   stripAnsi,

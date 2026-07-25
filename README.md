@@ -17,6 +17,12 @@ aivo grok -k <id> -m <model>    # pick a key and model
 aivo grok -p "explain this bug" # one-shot (grok's headless mode)
 ```
 
+Launches share one aivo-managed `GROK_HOME` at `<aivo config dir>/grok-home`, so grok
+remembers what it keeps there — sessions (`--resume`, `-c`, `grok sessions`), folder
+trust, cross-session memory, installed grok plugins — while each launch still gets its
+own leader socket. `aivo grok doctor` prints the home and what it remembers. Setting
+your own `GROK_HOME` opts out: that home is never written to.
+
 ## License
 
 MIT
